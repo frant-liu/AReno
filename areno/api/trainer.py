@@ -379,6 +379,21 @@ class Trainer:
                 stage=stage, step=step, epoch=epoch, role=role, status=status, extra=extra
             )
 
+    def record_training_event(
+        self,
+        *,
+        event_type: str,
+        step: int,
+        message: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist a structured training event alongside TensorBoard scalars."""
+
+        if self._metrics is not None:
+            self._metrics.record_training_event(
+                event_type=event_type, step=step, message=message, extra=extra
+            )
+
     def ensure_roles(self, roles: dict[str, ModelRole]) -> None:
         """Prepare backend-owned auxiliary model roles for algorithms like PPO."""
 

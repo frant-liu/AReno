@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import areno.api
-from areno.api.dashboard import record_dashboard_state
+from areno.api.dashboard import check_non_finite_values, record_dashboard_state
 from areno.api.data_utils import prompt_response_to_tokens_and_mask
 from areno.api.tokenizer import configure_chat_template_enable_thinking
 
@@ -82,6 +82,7 @@ class SFTTrainer:
                 train_time_s = time.perf_counter() - train_start
                 if isinstance(result, dict):
                     result["policy_train_wall_time_s"] = train_time_s
+                check_non_finite_values(result, step, self.areno)
                 self.logger.info("epoch=%d step=%d role=policy stage=train_end rows=%d", epoch, step, len(train_batch))
                 record_dashboard_state(self.areno, stage="train_end", epoch=epoch, step=step, role="policy")
                 self.logger.info("epoch=%d step=%d train_stats=%s", epoch, step, result)

@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-from areno.api.dashboard import record_dashboard_state
+from areno.api.dashboard import check_non_finite_values, record_dashboard_state, record_training_event
 from areno.api.tokenizer import configure_chat_template_enable_thinking
 
 
@@ -107,6 +107,21 @@ class PolicyOnlyTrainer:
                     self.logger.info(
                         "epoch=%d step=%d metric=reward_mean value=%.6f", epoch, step, float(np.mean(rewards_all))
                     )
+                    # Detect constant rewards across consecutive steps.
+                    current_reward_mean = float(np.mean(rewards_all))
+                    if getattr(self, "_last_reward_mean", None) is not None and self._last_reward_mean == current_reward_mean:
+                        self._reward_repeat_count = getattr(self, "_reward_repeat_count", 1) + 1
+                        if self._reward_repeat_count >= 5:
+                            record_training_event(
+                                self.areno,
+                                event_type="constant_reward",
+                                step=step,
+                                message=f"Reward mean unchanged for {self._reward_repeat_count} steps: {current_reward_mean}",
+                                extra={"value": current_reward_mean, "streak": self._reward_repeat_count},
+                            )
+                    else:
+                        self._reward_repeat_count = 1
+                    self._last_reward_mean = current_reward_mean
                 if rollout_logprobs:
                     self.logger.info(
                         "epoch=%d step=%d metric=rollout_logprob_mean value=%.6f",
@@ -116,6 +131,7 @@ class PolicyOnlyTrainer:
                     )
 
                 if train_batch:
+                    self._invalid_streak = 0
                     # PPO uses this hook to skip actor updates during the
                     # critic-only warmup window; GSPO/GRPO always train.
                     if not self._should_train_policy(step):
@@ -136,20 +152,45 @@ class PolicyOnlyTrainer:
                     record_dashboard_state(self.areno, stage="train_start", epoch=epoch, step=step, role=role)
                     train_start = time.perf_counter()
                     # 4) The actual gradient step happens inside the backend.
-                    result = self.areno.train(
-                        train_batch,
-                        self.loss_fn,
-                        mini_bs=self.config.mini_bs,
-                        gradient_accumulation_steps=self.config.gradient_accumulation_steps,
-                    )
+                    try:
+                        result = self.areno.train(
+                            train_batch,
+                            self.loss_fn,
+                            mini_bs=self.config.mini_bs,
+                            gradient_accumulation_steps=self.config.gradient_accumulation_steps,
+                        )
+                    except (RuntimeError, OSError) as exc:
+                        if "out of memory" not in str(exc).lower():
+                            raise
+                        record_training_event(
+                            self.areno,
+                            event_type="oom_recovery",
+                            step=step,
+                            message=f"CUDA OOM during train at step {step}, skipping",
+                        )
+                        self.areno.finish_step()
+                        step += 1
+                        continue
                     train_time_s = time.perf_counter() - train_start
                     if isinstance(result, dict):
                         result[f"{role}_train_wall_time_s"] = train_time_s
                     result = self._augment_train_stats(result)
+                    check_non_finite_values(result, step, self.areno)
                     self.logger.info("epoch=%d step=%d role=%s stage=train_end", epoch, step, role)
                     record_dashboard_state(self.areno, stage="train_end", epoch=epoch, step=step, role=role)
                     self.logger.info("epoch=%d step=%d train_stats=%s", epoch, step, result)
                     self._maybe_save(epoch, step)
+                else:
+                    # Track consecutive invalid/empty batches.
+                    self._invalid_streak = getattr(self, "_invalid_streak", 0) + 1
+                    if self._invalid_streak >= 3:
+                        record_training_event(
+                            self.areno,
+                            event_type="invalid_batch_streak",
+                            step=step,
+                            message=f"Empty/invalid batch for {self._invalid_streak} consecutive steps",
+                            extra={"streak": self._invalid_streak},
+                        )
                 step += 1
                 if self.config.max_steps is not None and step >= self.config.max_steps:
                     self.logger.info("epoch=%d step=%d stage=max_steps_reached", epoch, step)

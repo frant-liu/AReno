@@ -93,6 +93,8 @@ class Job:
         self._metric_keys: set[tuple[str, int, float]] = set()
         self._timeperf_keys: set[int] = set()
         self._sample_keys: set[tuple[int, int, int]] = set()
+        self.events: list[dict[str, Any]] = []
+        self._event_keys: set[tuple[int, str, str]] = set()
 
     @classmethod
     def from_json(cls, item: dict[str, Any]) -> Job:
@@ -116,6 +118,7 @@ class Job:
         job.config = dict(item.get("config") or {})
         job.config_text = item.get("config_text") or ""
         job.launch_config = dict(item.get("launch") or {})
+        job.events = list(item.get("events") or [])
         return job
 
     def to_json(self) -> dict[str, Any]:
@@ -141,6 +144,7 @@ class Job:
             "samples": self.samples[-50:],
             "timeperf": self.timeperf[-80:],
             "perf": self.perf,
+            "events": self.events[-200:],
         }
 
     def to_summary_json(self) -> dict[str, Any]:
@@ -273,6 +277,7 @@ class DashboardState:
         self._load_dashboard_state(job, path)
         self._load_tensorboard_scalars(job, path)
         self._load_rollout_samples(job, path)
+        self._load_training_events(job, path)
         self._load_run_config(job, path)
         for file in sorted(path.glob("*.jsonl"))[-4:]:
             if file.name.startswith("rollout_samples"):
@@ -379,6 +384,31 @@ class DashboardState:
                 item["time"] = now()
                 job.samples.append(item)
                 job.step = max(job.step, step)
+
+    def _load_training_events(self, job: Job, path: Path) -> None:
+        for event_file in training_event_sources(path, job_pid(job)):
+            try:
+                lines = event_file.read_text(encoding="utf-8").splitlines()[-500:]
+            except Exception:
+                continue
+            for line in lines:
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                if job.pid is not None and item.get("pid") not in (None, job.pid):
+                    continue
+                step = int(item.get("step", 0))
+                event_type = str(item.get("event_type", ""))
+                message = str(item.get("message", ""))
+                key = (step, event_type, message)
+                if key in job._event_keys:
+                    continue
+                job._event_keys.add(key)
+                item.setdefault("time", now())
+                job.events.append(item)
 
     def _load_run_config(self, job: Job, path: Path) -> None:
         text_file, json_file = run_config_sources(path, job_pid(job))
@@ -514,6 +544,25 @@ class DashboardState:
         ]
         points.sort(key=lambda point: int(point.get("step") or 0))
         return points[-max(1, min(limit, 5000)) :]
+
+    def event_series(self, job_id: str | None, *, event_type: str | None = None) -> list[dict[str, Any]]:
+        job = self.get_job(job_id)
+        if job is None:
+            return []
+        events = [
+            {
+                "step": int(event.get("step") or 0),
+                "event_type": event.get("event_type"),
+                "message": event.get("message", ""),
+                "extra": event.get("extra"),
+                "time": event.get("time"),
+            }
+            for event in job.events
+        ]
+        if event_type:
+            events = [event for event in events if event["event_type"] == event_type]
+        events.sort(key=lambda event: int(event.get("step") or 0))
+        return events[-500:]
 
     def scan_registered_jobs(self) -> None:
         registry_jobs = registered_job_items()
@@ -823,6 +872,13 @@ def rollout_sample_sources(path: Path, pid: int | None) -> list[Path]:
         return [file for file in candidates if file.exists()]
     legacy = path / "rollout_samples.jsonl"
     return [legacy] if legacy.exists() else sorted(path.glob("rollout_samples.*.jsonl"))
+
+
+def training_event_sources(path: Path, pid: int | None) -> list[Path]:
+    if pid is not None:
+        candidates = [path / f"training_events.{pid}.jsonl"]
+        return [file for file in candidates if file.exists()]
+    return sorted(path.glob("training_events.*.jsonl"))
 
 
 def dashboard_state_source(path: Path, pid: int | None) -> Path | None:
@@ -1500,6 +1556,11 @@ class Handler(BaseHTTPRequestHandler):
                 metric_name = query.get("name", [""])[0]
                 limit = int(query.get("limit", ["500"])[0] or 500)
                 self.json({"metric": metric_name, "points": STATE.metric_series(job_id, metric_name, limit=limit)})
+            elif path.startswith("/api/jobs/") and path.endswith("/events"):
+                job_id = path.split("/")[-2]
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                event_type = query.get("type", [None])[0]
+                self.json({"events": STATE.event_series(job_id, event_type=event_type)})
             elif path.startswith("/api/jobs/"):
                 job = STATE.get_job(path.split("/")[-1])
                 if not job:

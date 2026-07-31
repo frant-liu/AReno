@@ -145,6 +145,108 @@ The writer lives in ``areno.api.metrics``. It records three namespaces:
    Stage timings when available: ``time/rollout``, ``time/reward``,
    ``time/advantage``, and ``time/train``.
 
+Training events
+---------------
+
+AReno automatically detects anomalous training conditions and records them as
+structured events alongside TensorBoard scalars. Events are written to
+``training_events.{pid}.jsonl`` in the same metrics directory. Each line is a
+self-contained JSON object.
+
+Event types:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - ``event_type``
+     - Trigger condition
+   * - ``non_finite_value``
+     - A float value in the train result dict is NaN or Inf.
+   * - ``oom_recovery``
+     - A CUDA out-of-memory error was caught during training and the step was
+       skipped.
+   * - ``invalid_batch_streak``
+     - Three or more consecutive steps produced an empty or invalid training
+       batch.
+   * - ``constant_reward``
+     - The mean reward has not changed for five or more consecutive steps.
+
+Each event line has these fields:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Field
+     - Meaning
+   * - ``pid``
+     - Process id of the training run.
+   * - ``step``
+     - Training step at which the event was detected.
+   * - ``event_type``
+     - One of the types listed above.
+   * - ``message``
+     - Human-readable description (e.g. ``train/loss is nan at step 42``).
+   * - ``extra``
+     - Optional structured context (e.g. ``{"metric": "train/loss", "value": "nan"}``).
+   * - ``timestamp``
+     - Unix timestamp of when the event was recorded.
+
+Minimal example (no GPU or network required):
+
+.. code-block:: python
+
+   from areno.api.metrics import MetricsRecorder
+   import json
+
+   with MetricsRecorder("/tmp/areno-demo") as recorder:
+       recorder.record_training_event(
+           event_type="non_finite_value",
+           step=1,
+           message="train/loss is nan at step 1",
+           extra={"metric": "train/loss", "value": "nan"},
+       )
+       # Boundary input: empty message and step=0 are accepted.
+       recorder.record_training_event(
+           event_type="constant_reward",
+           step=0,
+           message="",
+       )
+
+   # Read the events JSONL artifact.
+   events_file = recorder._events_file
+   for line in events_file.read_text().splitlines():
+       print(json.loads(line))
+   # {"pid": ..., "step": 1, "event_type": "non_finite_value", ...}
+   # {"pid": ..., "step": 0, "event_type": "constant_reward", ...}
+
+Dashboard overlay
+~~~~~~~~~~~~~~~~~
+
+When the dashboard is running, events are loaded automatically and displayed
+as clickable markers on the TensorBoard scalar chart. Each event type has a
+distinct color:
+
+* ``non_finite_value`` -- red
+* ``oom_recovery`` -- orange
+* ``invalid_batch_streak`` -- yellow
+* ``constant_reward`` -- purple
+
+Clicking a marker opens a detail panel with the event message, structured
+``extra`` fields, and nearby log lines for the affected step. Event type
+filters (toggles in the chart header) are independent of the metric curve --
+toggling a filter does not modify or hide metric data.
+
+Limitations:
+
+* Only the four automatic event types are recorded; custom events are not
+  supported through the public API.
+* Event detection happens in the trainer loop; GPU-only steps (rollout, model
+  init) are not covered by these events.
+* Events are appended to the JSONL file and never modify existing TensorBoard
+  scalar data.
+
 Agentic diagnostics
 -------------------
 

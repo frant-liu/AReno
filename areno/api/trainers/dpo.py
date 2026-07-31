@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import areno.api
-from areno.api.dashboard import record_dashboard_state
+from areno.api.dashboard import check_non_finite_values, record_dashboard_state
 from areno.api.data_utils import apply_chat_template, encode_prompt_value, response_to_tokens_and_mask
 from areno.api.roles import ModelRole
 from areno.api.tokenizer import configure_chat_template_enable_thinking
@@ -118,6 +118,7 @@ class DPOTrainer:
                 if isinstance(result, dict):
                     result["ref_logprob_forward_time_s"] = ref_time_s
                     result["policy_train_wall_time_s"] = train_time_s
+                check_non_finite_values(result, step, self.areno)
                 self.logger.info(
                     "epoch=%d step=%d role=policy stage=train_end pairs=%d", epoch, step, len(train_batch) // 2
                 )

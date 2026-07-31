@@ -1126,6 +1126,10 @@ function MetricChart({ jobId, metricsDir, refreshNonce }) {
   const [metricList, setMetricList] = useState([]);
   const [points, setPoints] = useState([]);
   const [metricLoading, setMetricLoading] = useState(false);
+  const [events, setEvents] = useState([]);
+  const [hiddenEventTypes, setHiddenEventTypes] = useState({});
+  const [activeEvent, setActiveEvent] = useState(null);
+  const [logs, setLogs] = useState([]);
   const [prevJobId, setPrevJobId] = useState(jobId);
   // Reset the selection during render (not in an effect) when the job changes so
   // the reset happens before any effect runs. This avoids a stale-name fetch and
@@ -1137,6 +1141,8 @@ function MetricChart({ jobId, metricsDir, refreshNonce }) {
     setMetricList([]);
     setPoints([]);
     setMetricLoading(false);
+    setEvents([]);
+    setActiveEvent(null);
   }
   const names = metricNamesFrom(metricList);
   const effectiveName = resolveActiveMetricName(names, selectedName);
@@ -1184,10 +1190,52 @@ function MetricChart({ jobId, metricsDir, refreshNonce }) {
       cancelled = true;
     };
   }, [jobId, effectiveName, refreshNonce]);
+  useEffect(() => {
+    let cancelled = false;
+    if (!jobId) return undefined;
+    api(`/api/jobs/${jobId}/events`)
+      .then((data) => {
+        if (cancelled) return;
+        setEvents(data.events || []);
+      })
+      .catch(() => {
+        if (!cancelled) setEvents([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId, refreshNonce]);
+  useEffect(() => {
+    if (!activeEvent) {
+      setLogs([]);
+      return undefined;
+    }
+    let cancelled = false;
+    api(`/api/jobs/${jobId}`)
+      .then((data) => {
+        if (cancelled) return;
+        const step = activeEvent.step;
+        const allLogs = data.job?.logs || [];
+        const pattern = new RegExp(`step[= ]${step}\\b`, "i");
+        const matched = allLogs.filter((line) => pattern.test(line));
+        setLogs(matched.length ? matched.slice(-20) : allLogs.slice(-20));
+      })
+      .catch(() => {
+        if (!cancelled) setLogs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId, activeEvent]);
   const activeName = effectiveName;
   const visiblePoints = points.slice(-240);
   const smoothed = smoothTensorboard(visiblePoints, smooth);
   const plot = buildMetricPlot(visiblePoints, smoothed);
+  const eventTypeCounts = events.reduce((acc, event) => {
+    acc[event.event_type] = (acc[event.event_type] || 0) + 1;
+    return acc;
+  }, {});
+  const visibleEvents = events.filter((event) => !hiddenEventTypes[event.event_type] && plot.stepToX(event.step) != null);
   return (
     <div className="chart">
       <div className="chartHeader">
@@ -1211,12 +1259,55 @@ function MetricChart({ jobId, metricsDir, refreshNonce }) {
           </g>
           <polyline className="rawLine" points={plot.raw} />
           <polyline className="smoothLine" points={plot.smooth} />
+          {visibleEvents.map((event, index) => {
+            const x = plot.stepToX(event.step);
+            return (
+              <g key={`event-${index}`} className={`eventMarker event-${event.event_type}`} onClick={() => setActiveEvent(event)}>
+                <circle cx={x} cy={10} r="4" />
+                <line x1={x} y1={14} x2={x} y2={170} />
+                <title>{event.message}</title>
+              </g>
+            );
+          })}
           {visiblePoints.slice(-24).map((point, index) => (
             <circle key={`${point.step}-${index}`} cx={plot.coords[index + Math.max(0, visiblePoints.length - 24)]?.x || 0} cy={plot.coords[index + Math.max(0, visiblePoints.length - 24)]?.y || 0} r="2.2">
               <title>{`${activeName} step ${point.step}: ${point.value}`}</title>
             </circle>
           ))}
         </svg>
+      )}
+      {Object.keys(eventTypeCounts).length > 0 && (
+        <div className="eventFilters">
+          {Object.entries(eventTypeCounts).map(([type, count]) => (
+            <label key={type} className={`eventToggle event-${type} ${hiddenEventTypes[type] ? "off" : ""}`}>
+              <input type="checkbox" checked={!hiddenEventTypes[type]} onChange={() => setHiddenEventTypes((prev) => ({ ...prev, [type]: !prev[type] }))} />
+              {type.replace(/_/g, " ")} ({count})
+            </label>
+          ))}
+        </div>
+      )}
+      {activeEvent && (
+        <div className="eventDetail" onClick={() => setActiveEvent(null)}>
+          <div className="eventDetailCard" onClick={(event) => event.stopPropagation()}>
+            <div className="eventDetailHeader">
+              <span className={`eventBadge event-${activeEvent.event_type}`}>{activeEvent.event_type.replace(/_/g, " ")}</span>
+              <span>step {activeEvent.step}</span>
+              <button onClick={() => setActiveEvent(null)}>×</button>
+            </div>
+            <p className="eventMessage">{activeEvent.message}</p>
+            {activeEvent.extra && (
+              <pre className="eventExtra">{JSON.stringify(activeEvent.extra, null, 2)}</pre>
+            )}
+            <div className="eventLogContext">
+              <span className="eventLogLabel">Nearby log lines</span>
+              {logs.length ? (
+                logs.map((line, index) => <div key={index} className="eventLogLine">{line}</div>)
+              ) : (
+                <div className="eventLogLine muted">No matching log lines.</div>
+              )}
+            </div>
+          </div>
+        </div>
       )}
       <div className="plotFooter">
         <span>{activeName || "metric"} · {points.length} points</span>
@@ -1237,7 +1328,7 @@ function smoothTensorboard(points, smooth) {
 }
 
 function buildMetricPlot(rawPoints, smoothPoints) {
-  if (!rawPoints.length) return { raw: "", smooth: "", coords: [], minLabel: "n/a", maxLabel: "n/a" };
+  if (!rawPoints.length) return { raw: "", smooth: "", coords: [], stepToX: () => null, minLabel: "n/a", maxLabel: "n/a" };
   const allValues = [...rawPoints, ...smoothPoints].map((point) => point.value);
   const min = Math.min(...allValues);
   const max = Math.max(...allValues);
@@ -1245,8 +1336,12 @@ function buildMetricPlot(rawPoints, smoothPoints) {
   const stepMin = rawPoints[0].step;
   const stepMax = rawPoints[rawPoints.length - 1].step;
   const stepSpan = Math.max(stepMax - stepMin, 1);
+  const stepToX = (step) => {
+    if (step < stepMin || step > stepMax) return null;
+    return ((step - stepMin) / stepSpan) * 700 + 10;
+  };
   const coord = (point) => ({
-    x: ((point.step - stepMin) / stepSpan) * 700 + 10,
+    x: stepToX(point.step),
     y: 168 - ((point.value - min) / span) * 146,
   });
   const rawCoords = rawPoints.map(coord);
@@ -1255,6 +1350,7 @@ function buildMetricPlot(rawPoints, smoothPoints) {
     raw: rawCoords.map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" "),
     smooth: smoothCoords.map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" "),
     coords: rawCoords,
+    stepToX,
     minLabel: compactNumber(min),
     maxLabel: compactNumber(max),
   };

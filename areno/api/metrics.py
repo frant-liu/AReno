@@ -29,6 +29,7 @@ class MetricsRecorder:
         self._writer = create_tensorboard_writer(log_dir)
         self._state_file = self._log_dir / f"dashboard_state.{os.getpid()}.json"
         self._sample_file = self._log_dir / f"rollout_samples.{os.getpid()}.jsonl"
+        self._events_file = self._log_dir / f"training_events.{os.getpid()}.jsonl"
         self._closed = False
 
     def record_train_step(self, *, step: int, train_result, train_batch, timings: dict[str, float] | None = None):
@@ -47,6 +48,33 @@ class MetricsRecorder:
         sample.setdefault("pid", os.getpid())
         with self._sample_file.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(sample, ensure_ascii=False) + "\n")
+
+    def record_training_event(
+        self,
+        *,
+        event_type: str,
+        step: int,
+        message: str = "",
+        extra: dict | None = None,
+    ) -> None:
+        """Append a structured training event to the events JSONL artifact.
+
+        Events (non-finite values, OOM recovery, invalid-batch streaks, constant
+        rewards) are written as one JSON object per line so the dashboard can
+        overlay them on metric charts independently of the TensorBoard scalars.
+        """
+
+        payload = {
+            "pid": os.getpid(),
+            "step": int(step),
+            "event_type": event_type,
+            "message": message,
+            "timestamp": time.time(),
+        }
+        if extra:
+            payload["extra"] = extra
+        with self._events_file.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
     def record_dashboard_state(
         self,
